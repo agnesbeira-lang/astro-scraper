@@ -33,8 +33,8 @@ DATASET = os.getenv("BQ_DATASET", "daily_astro")
 TABLE = os.getenv("BQ_TABLE", "master_astro")
 TABLE_ID = f"{PROJECT}.{DATASET}.{TABLE}"
 STAGING_ID = f"{TABLE_ID}_staging"
-VIEW_ID = f"{PROJECT}.{DATASET}.v_compare"
-VIEW_SQL_FILE = "v_compare.sql"                        # opsional: isi SELECT view lama
+VIEWS = ["v_master", "v_compare"]                      # urutan penting: v_compare membaca v_master
+MAPPING_ID = f"{PROJECT}.mapping.mapping-brand-kategori"
 DAYS_KEEP = int(os.getenv("DAYS_KEEP", "90"))          # batas histori agar tetap di kuota gratis
 MIN_ROWS = int(os.getenv("MIN_ROWS", "1000"))          # pengaman: tolak hasil scrape yang terlalu sedikit
 DRIVE_FOLDER_NAME = os.getenv("DRIVE_FOLDER_NAME", "astro-scrape")
@@ -113,6 +113,22 @@ def table_schema(client, columns):
         return [bigquery.SchemaField(c, kind(c)) for c in columns]
 
 
+def refresh_table(client, table_id):
+    """Salin ulang tabel yang punya tanggal expired supaya umurnya mulai dari nol lagi."""
+    backup = f"{table_id}_backup"
+    try:
+        table = client.get_table(table_id)
+    except NotFound:
+        client.copy_table(backup, table_id).result()   # pulihkan dari backup; error kalau tidak ada
+        return
+    if table.table_type != "TABLE" or table.expires is None:
+        return
+    client.delete_table(backup, not_found_ok=True)
+    client.copy_table(table_id, backup).result()
+    client.delete_table(table_id)
+    client.copy_table(backup, table_id).result()
+
+
 def rebuild_bigquery(svc, folder_id, columns):
     client = bq_client()
     location = client.get_dataset(f"{PROJECT}.{DATASET}").location
@@ -161,14 +177,14 @@ def rebuild_bigquery(svc, folder_id, columns):
     client.copy_table(STAGING_ID, TABLE_ID, location=location).result()
     client.delete_table(STAGING_ID, not_found_ok=True)
 
-    # 4) buat ulang view
-    if os.path.exists(VIEW_SQL_FILE):
-        with open(VIEW_SQL_FILE, encoding="utf-8") as fh:
+    # 4) perpanjang umur tabel mapping, lalu buat ulang view
+    refresh_table(client, MAPPING_ID)
+    for name in VIEWS:
+        with open(f"{name}.sql", encoding="utf-8") as fh:
             select = fh.read().strip().rstrip(";")
-    else:
-        select = f"SELECT * FROM `{TABLE_ID}`"
-    client.delete_table(VIEW_ID, not_found_ok=True)
-    client.query(f"CREATE VIEW `{VIEW_ID}` AS {select}", location=location).result()
+        view_id = f"{PROJECT}.{DATASET}.{name}"
+        client.delete_table(view_id, not_found_ok=True)
+        client.query(f"CREATE VIEW `{view_id}` AS {select}").result()   # lokasi ditentukan otomatis
     log.info("BigQuery OK: %s hari, %s s/d %s", len(files), min(files), max(files))
 
 
