@@ -1,19 +1,24 @@
-"""Pipeline harian: scrape Astro -> BigQuery (master_astro) -> arsip Google Drive.
+"""Pipeline harian: scrape Astro -> arsip Google Drive -> bangun ulang master_astro + v_compare.
 
-Dijalankan oleh GitHub Actions (lihat .github/workflows/daily_scrape.yml).
+BigQuery Sandbox menghapus tabel/view/partisi setelah 60 hari. Karena itu master_astro (tanpa
+partisi) dan v_compare dibuat ulang SETIAP HARI dari arsip Drive.
+
 Secret yang dibaca dari environment variable:
   ASTRO_DEVICE_ID      x-device-id dari browser (opsional, kalau kosong memakai ID acak)
   GCP_SA_KEY           isi file JSON service account BigQuery
-  DRIVE_CLIENT_ID, DRIVE_CLIENT_SECRET, DRIVE_REFRESH_TOKEN   untuk arsip Google Drive (opsional)
+  DRIVE_CLIENT_ID, DRIVE_CLIENT_SECRET, DRIVE_REFRESH_TOKEN   arsip Google Drive (WAJIB)
 """
 import io
 import json
 import logging
 import os
+import re
 import sys
 import time
+from datetime import date, timedelta
 
 import pandas as pd
+from google.api_core.exceptions import NotFound
 from google.auth.transport.requests import Request
 from google.cloud import bigquery
 from google.oauth2 import service_account
@@ -27,6 +32,10 @@ PROJECT = os.getenv("BQ_PROJECT", "marketplace-tracker-513006")
 DATASET = os.getenv("BQ_DATASET", "daily_astro")
 TABLE = os.getenv("BQ_TABLE", "master_astro")
 TABLE_ID = f"{PROJECT}.{DATASET}.{TABLE}"
+STAGING_ID = f"{TABLE_ID}_staging"
+VIEW_ID = f"{PROJECT}.{DATASET}.v_compare"
+VIEW_SQL_FILE = "v_compare.sql"                        # opsional: isi SELECT view lama
+DAYS_KEEP = int(os.getenv("DAYS_KEEP", "90"))          # batas histori agar tetap di kuota gratis
 MIN_ROWS = int(os.getenv("MIN_ROWS", "1000"))          # pengaman: tolak hasil scrape yang terlalu sedikit
 DRIVE_FOLDER_NAME = os.getenv("DRIVE_FOLDER_NAME", "astro-scrape")
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
@@ -68,18 +77,15 @@ def _to_bool(v):
 
 
 def conform(df, schema):
-    """Samakan kolom df dengan schema tabel master_astro (nama, urutan, tipe).
+    """Samakan kolom df dengan schema (nama, urutan, tipe).
     CSV load di BigQuery mencocokkan kolom berdasarkan URUTAN, jadi urutan harus persis sama."""
     lower_map = {c.lower(): c for c in df.columns}
     out = pd.DataFrame(index=df.index)
-    used, missing = set(), []
     for f in schema:
         src = f.name if f.name in df.columns else lower_map.get(f.name.lower())
         if src is None:
-            missing.append(f.name)
             out[f.name] = pd.Series([None] * len(df), index=df.index, dtype="object")
             continue
-        used.add(src)
         s = df[src]
         t = f.field_type.upper()
         if t in ("INTEGER", "INT64"):
@@ -90,31 +96,80 @@ def conform(df, schema):
             out[f.name] = s.map(_to_bool).astype("string")
         else:
             out[f.name] = s.astype("string")
-    extra = [c for c in df.columns if c not in used]
-    if missing:
-        log.warning("Kolom ada di tabel tapi tidak ada di hasil scrape (diisi kosong): %s", missing)
-    if extra:
-        log.warning("Kolom BARU dari API yang belum ada di tabel (tidak dimuat): %s", extra)
     return out
 
 
-def load_bigquery(df):
+def table_schema(client, columns):
+    """Pakai schema master_astro yang ada. Kalau sudah hilang, buat dari nama kolom."""
+    try:
+        return client.get_table(TABLE_ID).schema
+    except NotFound:
+        def kind(c):
+            if c == "scrape_date":
+                return "DATE"
+            if c in NUMERIC or c == "location_id":
+                return "INTEGER"
+            return "FLOAT" if c == "discount_pct_calc" else "STRING"
+        return [bigquery.SchemaField(c, kind(c)) for c in columns]
+
+
+def rebuild_bigquery(svc, folder_id, columns):
     client = bq_client()
-    table = client.get_table(TABLE_ID)            # error jelas kalau tabel belum ada
     location = client.get_dataset(f"{PROJECT}.{DATASET}").location
-    out = conform(df, table.schema)
-    buf = io.BytesIO(out.to_csv(index=False).encode("utf-8"))
-    cfg = bigquery.LoadJobConfig(
-        source_format=bigquery.SourceFormat.CSV,
-        skip_leading_rows=1,
-        schema=table.schema,
-        allow_quoted_newlines=True,
-        write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,   # menimpa partisi hari ini saja
-    )
-    day = S.TODAY.replace("-", "")
-    job = client.load_table_from_file(buf, f"{TABLE_ID}${day}", job_config=cfg, location=location)
-    job.result()
-    log.info("BigQuery OK: %s baris dimuat ke partisi %s", job.output_rows, S.TODAY)
+    schema = table_schema(client, columns)
+    cutoff = str(date.fromisoformat(S.TODAY) - timedelta(days=DAYS_KEEP - 1))
+
+    files, token = {}, None
+    while True:
+        r = svc.files().list(q=f"'{folder_id}' in parents and trashed=false",
+                             fields="nextPageToken, files(id,name)", pageSize=1000,
+                             pageToken=token).execute()
+        for f in r.get("files", []):
+            m = re.match(r"^astro_(\d{4}-\d{2}-\d{2})\.csv\.gz$", f["name"])
+            if m and m.group(1) >= cutoff:
+                files[m.group(1)] = f["id"]
+        token = r.get("nextPageToken")
+        if not token:
+            break
+    if S.TODAY not in files:
+        raise RuntimeError("File hari ini tidak ditemukan di Drive")
+
+    # 1) muat semua file ke tabel staging, satu per satu
+    client.delete_table(STAGING_ID, not_found_ok=True)
+    for day in sorted(files):
+        raw = svc.files().get_media(fileId=files[day]).execute()
+        df = pd.read_csv(io.BytesIO(raw), compression="gzip", dtype=str)
+        buf = io.BytesIO(conform(df, schema).to_csv(index=False).encode("utf-8"))
+        cfg = bigquery.LoadJobConfig(
+            source_format=bigquery.SourceFormat.CSV, skip_leading_rows=1, schema=schema,
+            allow_quoted_newlines=True, write_disposition="WRITE_APPEND")
+        client.load_table_from_file(buf, STAGING_ID, job_config=cfg, location=location).result()
+        log.info("Dimuat %s: %s baris", day, len(df))
+
+    # 2) pengaman: jangan ganti tabel kalau ada tanggal lama yang tidak ada di Drive
+    try:
+        sql = f"SELECT DISTINCT CAST(scrape_date AS STRING) d FROM `{TABLE_ID}`"
+        old = {r.d for r in client.query(sql, location=location).result()}
+    except NotFound:
+        old = set()
+    missing = sorted(d for d in old if d and d >= cutoff and d not in files)
+    if missing:
+        raise RuntimeError(f"Tanggal ada di BigQuery tapi tidak di Drive: {missing}. master_astro tidak diubah.")
+
+    # 3) ganti master_astro dengan isi staging (umur 60 hari mulai dari nol lagi)
+    client.delete_table(TABLE_ID, not_found_ok=True)
+    client.copy_table(STAGING_ID, TABLE_ID, location=location).result()
+    client.delete_table(STAGING_ID, not_found_ok=True)
+
+    # 4) buat ulang view
+    if os.path.exists(VIEW_SQL_FILE):
+        with open(VIEW_SQL_FILE, encoding="utf-8") as fh:
+            select = fh.read().strip().rstrip(";")
+    else:
+        select = f"SELECT * FROM `{TABLE_ID}`"
+    client.delete_table(VIEW_ID, not_found_ok=True)
+    client.query(f"CREATE VIEW `{VIEW_ID}` AS {select}", location=location).result()
+    log.info("BigQuery OK: %s hari, %s s/d %s", len(files), min(files), max(files))
 
 
 # ── Google Drive (arsip) ───────────────────────────────────────────────────
@@ -154,6 +209,7 @@ def upload_drive(path):
         svc.files().create(body={"name": name, "parents": [folder_id]},
                            media_body=media, fields="id").execute()
     log.info("Drive OK: %s", name)
+    return svc, folder_id
 
 
 # ── Main ───────────────────────────────────────────────────────────────────
@@ -169,29 +225,12 @@ def main():
 
     if len(df) < MIN_ROWS:
         raise RuntimeError(f"Hanya {len(df)} baris (< {MIN_ROWS}). Kemungkinan diblokir/terpotong, "
-                           "data TIDAK dimuat agar partisi hari ini tidak rusak.")
+                           "data TIDAK dimuat.")
 
-    errors = []
-
-    try:
-        load_bigquery(df)
-    except Exception:
-        log.exception("Load BigQuery GAGAL")
-        errors.append("bigquery")
-
-    if os.getenv("DRIVE_REFRESH_TOKEN"):
-        try:
-            path = os.path.join(S.OUT_DIR, f"astro_{S.TODAY}.csv.gz")
-            df.to_csv(path, index=False, compression="gzip", encoding="utf-8")
-            upload_drive(path)
-        except Exception:
-            log.exception("Upload Drive GAGAL")
-            errors.append("drive")
-    else:
-        log.info("DRIVE_REFRESH_TOKEN kosong, arsip Drive dilewati")
-
-    if errors:
-        sys.exit(f"Pipeline selesai dengan error di: {', '.join(errors)}")
+    path = os.path.join(S.OUT_DIR, f"astro_{S.TODAY}.csv.gz")
+    df.to_csv(path, index=False, compression="gzip", encoding="utf-8")
+    svc, folder_id = upload_drive(path)            # Drive dulu: sumber untuk BigQuery
+    rebuild_bigquery(svc, folder_id, list(df.columns))
     log.info("Pipeline selesai tanpa error")
 
 
