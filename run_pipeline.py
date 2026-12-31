@@ -162,6 +162,32 @@ def legacy_files(cutoff):
         return None, {}
 
 
+def ensure_mapping(client, location):
+    """Mapping brand/kategori: dari mapping.csv di repo; kalau tidak ada, pakai tabel yang ada."""
+    cols = ["brand_id", "product_id", "brand", "kategori", "type"]
+    schema = [bigquery.SchemaField(c, "STRING") for c in cols]
+    if os.path.exists("mapping.csv"):
+        client.create_dataset(bigquery.Dataset(f"{PROJECT}.mapping"), exists_ok=True)
+        df = pd.read_csv("mapping.csv", dtype=str, sep=None, engine="python", encoding="utf-8-sig")
+        df.columns = [c.strip().lower() for c in df.columns]
+        lacking = [c for c in cols if c not in df.columns]
+        if lacking or df.empty:
+            raise RuntimeError(f"mapping.csv kosong atau kolomnya kurang: {lacking}")
+        client.delete_table(MAPPING_ID, not_found_ok=True)
+        cfg = bigquery.LoadJobConfig(schema=schema, source_format=bigquery.SourceFormat.CSV,
+                                     skip_leading_rows=1, allow_quoted_newlines=True)
+        buf = io.BytesIO(df[cols].to_csv(index=False).encode("utf-8"))
+        client.load_table_from_file(buf, MAPPING_ID, job_config=cfg, location=location).result()
+        log.info("Mapping dimuat dari mapping.csv: %s baris", len(df))
+        return
+    try:
+        refresh_table(client, MAPPING_ID)
+    except NotFound:
+        client.create_dataset(bigquery.Dataset(f"{PROJECT}.mapping"), exists_ok=True)
+        client.create_table(bigquery.Table(MAPPING_ID, schema=schema), exists_ok=True)
+        print("::warning::Tabel mapping hilang. Dibuat KOSONG: brand/kategori/grup akan kosong. Upload mapping.csv.")
+
+
 def rebuild_bigquery(svc, folder_id, columns):
     client = bq_client()
     location = client.get_dataset(f"{PROJECT}.{DATASET}").location
@@ -232,7 +258,7 @@ def rebuild_bigquery(svc, folder_id, columns):
     client.delete_table(STAGING_ID, not_found_ok=True)
 
     # 4) perpanjang umur tabel mapping, lalu buat ulang view
-    refresh_table(client, MAPPING_ID)
+    ensure_mapping(client, location)
     for name in VIEWS:
         with open(f"{name}.sql", encoding="utf-8") as fh:
             select = fh.read().strip().rstrip(";")
